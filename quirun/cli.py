@@ -7,6 +7,7 @@ existe desde el día uno.
 
 import sqlite3
 import sys
+import webbrowser
 from datetime import date, timedelta
 
 import typer
@@ -22,10 +23,21 @@ if sys.platform == "win32":
 from rich.console import Console
 from rich.table import Table
 
+from quirun.dashboard import render_dashboard
+from quirun.fitness.critical_speed import estimate_critical_speed
 from quirun.models import Activity, Goal, PlannedWeek, Profile, SessionType
 from quirun.planner.generator import generar_semana
 from quirun.planner.validator import HardConstraintViolation
-from quirun.storage import add_activity, get_connection, load_activities, load_goal, load_profile, save_goal, save_profile
+from quirun.storage import (
+    add_activity,
+    default_db_path,
+    get_connection,
+    load_activities,
+    load_goal,
+    load_profile,
+    save_goal,
+    save_profile,
+)
 
 app = typer.Typer(help="QuiRun — entrenador de running por CLI")
 console = Console()
@@ -218,6 +230,42 @@ def why() -> None:
         tabla.add_row(regla.rule_id, "sí" if regla.triggered else "no", regla.reason)
 
     console.print(tabla)
+
+
+@app.command()
+def dashboard(
+    abrir: bool = typer.Option(True, "--open/--no-open", help="Abrir el dashboard en el navegador"),
+) -> None:
+    """Genera un dashboard HTML local: progreso, historial completo y próximas semanas."""
+    conn = get_connection()
+    profile, goal = _requerir_perfil_y_objetivo(conn)
+    historial = load_activities(conn)
+    conn.close()
+
+    hoy = date.today()
+    fitness = estimate_critical_speed(historial, today=hoy)
+    lunes_actual = _monday_of(hoy)
+
+    try:
+        semana_actual = generar_semana(historial, goal, profile, week_start=lunes_actual)
+        semana_siguiente = generar_semana(
+            historial, goal, profile, week_start=lunes_actual + timedelta(days=7)
+        )
+    except HardConstraintViolation as exc:
+        console.print(f"[red]No se pudo generar el dashboard: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    contenido_html = render_dashboard(
+        profile, goal, historial, fitness, semana_actual, semana_siguiente, hoy
+    )
+
+    ruta = default_db_path().parent / "dashboard.html"
+    ruta.write_text(contenido_html, encoding="utf-8")
+
+    console.print(f"[green]Dashboard generado en {ruta}[/green]")
+
+    if abrir:
+        webbrowser.open(ruta.as_uri())
 
 
 if __name__ == "__main__":
