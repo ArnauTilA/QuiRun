@@ -12,13 +12,16 @@ capas de reglas/fitness/planner y produce texto. No accede a storage.
 import html
 from datetime import date, timedelta
 
-from quirun.fitness.zones import pace_range_s_per_km
-from quirun.models import Activity, FitnessEstimate, Goal, PlannedWeek, Profile, Zone
+from quirun.models import Activity, Goal, PaceEstimate, PlannedWeek, Profile, TrajectoryCheck
 from quirun.planner.generator import generar_semana
 from quirun.planner.validator import HardConstraintViolation
 
 _NOMBRES_DIA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
-_CONFIANZA_ES = {"low": "baja", "medium": "media", "high": "alta"}
+_TRAYECTORIA_ES = {
+    "on_track": ("var(--good)", "Con margen"),
+    "tight": ("var(--ok)", "Justo"),
+    "unrealistic": ("var(--warn)", "No da tiempo"),
+}
 
 
 def _esc(texto: str) -> str:
@@ -209,7 +212,8 @@ def render_dashboard(
     profile: Profile,
     goal: Goal,
     activities: list[Activity],
-    fitness: FitnessEstimate,
+    pace: PaceEstimate,
+    trayectoria: TrajectoryCheck,
     semana_actual: PlannedWeek,
     semana_siguiente: PlannedWeek,
     hoy: date,
@@ -218,17 +222,22 @@ def render_dashboard(
     total_km_historico = sum(a.distance_km for a in activities)
     total_sesiones = len(activities)
 
-    rango_maraton = pace_range_s_per_km(fitness, Zone.MARATHON)
-    rango_facil = pace_range_s_per_km(fitness, Zone.EASY)
-    confianza = _CONFIANZA_ES.get(fitness.confidence, fitness.confidence)
+    ritmo_maraton = (
+        _formatear_ritmo(pace.long_pace_s_km) if pace.long_pace_s_km is not None else "—"
+    )
+    ritmo_facil = (
+        _formatear_ritmo(pace.easy_pace_s_km) if pace.easy_pace_s_km is not None else "—"
+    )
 
-    aviso_calibrando = ""
-    if fitness.method == "fallback_easy_pace":
-        aviso_calibrando = (
-            "<p class='aviso'>Calibrando: la estimación de forma todavía se basa en una "
-            "heurística de arranque, no en datos suficientes. Se ajustará sola en cuanto "
-            "haya más historial.</p>"
+    aviso_sin_tiradas = ""
+    if pace.n_long == 0:
+        aviso_sin_tiradas = (
+            "<p class='aviso'>Todavía no hay tiradas largas registradas: el ritmo de "
+            "maratón de arriba no es un dato tuyo, es un guion. Se sustituye por tu "
+            "ritmo real en cuanto registres tu primera tirada larga.</p>"
         )
+
+    color_trayectoria, etiqueta_trayectoria = _TRAYECTORIA_ES[trayectoria.status]
 
     volumen = _volumen_semanal_comparado(activities, goal, profile, hoy)
     logs_ordenados = sorted(activities, key=lambda a: a.date, reverse=True)
@@ -258,14 +267,14 @@ def render_dashboard(
 
 <section class="tarjetas">
   <div class="tarjeta">
-    <span class="tarjeta-etiqueta">Ritmo estimado de maratón</span>
-    <span class="tarjeta-valor">{_formatear_rango_ritmo(rango_maraton)}</span>
-    <span class="tarjeta-nota">confianza {confianza}</span>
+    <span class="tarjeta-etiqueta">Ritmo reciente de tirada larga</span>
+    <span class="tarjeta-valor">{ritmo_maraton}</span>
+    <span class="tarjeta-nota">proxy de ritmo de maratón, dato real tuyo</span>
   </div>
   <div class="tarjeta">
-    <span class="tarjeta-etiqueta">Ritmo fácil</span>
-    <span class="tarjeta-valor">{_formatear_rango_ritmo(rango_facil)}</span>
-    <span class="tarjeta-nota">zona base, &lt;80% CS</span>
+    <span class="tarjeta-etiqueta">Ritmo fácil reciente</span>
+    <span class="tarjeta-valor">{ritmo_facil}</span>
+    <span class="tarjeta-nota">media de rodajes, últimas 8 semanas</span>
   </div>
   <div class="tarjeta">
     <span class="tarjeta-etiqueta">Km registrados</span>
@@ -278,7 +287,18 @@ def render_dashboard(
     <span class="tarjeta-nota">{len(semana_actual.sessions)} sesiones previstas</span>
   </div>
 </section>
-{aviso_calibrando}
+{aviso_sin_tiradas}
+
+<section class="bloque">
+  <h2>¿Vas a tiempo? <span class="trayectoria-pill" style="--tc: {color_trayectoria}">{etiqueta_trayectoria}</span></h2>
+  <p>{trayectoria.message}</p>
+  {f"<p class='aviso'>{trayectoria.suggested_alternative}</p>" if trayectoria.suggested_alternative else ""}
+  <p class="aviso-suave">
+    Tirada larga actual: {trayectoria.current_long_run_km:.1f} km · objetivo: {trayectoria.target_long_run_km:.0f} km ·
+    {trayectoria.weeks_remaining} semanas por delante (mínimo estimado para llegar: {trayectoria.weeks_needed_min}).
+    Basado en volumen, no en una predicción de ritmo o marca.
+  </p>
+</section>
 
 <section class="bloque">
   <h2>Progreso — volumen semanal (real vs. planificado)</h2>
@@ -375,6 +395,11 @@ h2 { font-size: 1.05rem; margin: 0 0 12px; color: var(--text); }
 .fase-pill {
   background: var(--accent-soft); color: var(--accent);
   border-radius: 999px; padding: 6px 14px; font-size: 0.85rem; font-weight: 600;
+}
+.trayectoria-pill {
+  background: color-mix(in srgb, var(--tc) 16%, transparent); color: var(--tc);
+  border-radius: 999px; padding: 3px 12px; font-size: 0.78rem; font-weight: 600;
+  vertical-align: middle; margin-left: 8px;
 }
 .tarjetas {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));

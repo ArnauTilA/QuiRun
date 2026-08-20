@@ -3,17 +3,16 @@
 `generar_semana()` no recibe ni lee ningún plan previo: cada semana se
 construye desde el historial real. Esto garantiza HR-2 por construcción.
 
-Versión Hito 1: plan conservador (rodajes fáciles + una tirada larga).
-En semanas 2-4 de calibración se añade una sesión corta y más rápida
-(SPEC.md sección 7) para que el estimador de Critical Speed tenga datos
-a distinto ritmo, no solo distinta duración al mismo ritmo fácil.
-La progresión de fase e intensidad (R-ADAPT-*) llega en el Hito 2.
+La tirada larga progresa hacia TARGET_LONG_RUN_KM, acotada por HR-1 (mismo
+techo de seguridad que cualquier sesión), con descargas periódicas y taper
+al final. El resto de días son rodajes fáciles que reflejan tu media
+reciente real, reducidos también en semanas de descarga/taper.
 """
 
 from dataclasses import replace
 from datetime import date, timedelta
 
-from quirun.fitness.critical_speed import estimate_critical_speed
+from quirun.fitness.pace import estimate_pace
 from quirun.models import (
     Activity,
     AppliedRule,
@@ -26,14 +25,15 @@ from quirun.models import (
     Zone,
 )
 from quirun.planner.validator import Context, validar
-from quirun.rules.constants import (
-    CALIBRATION_VARIETY_KM,
-    HR1_FALLBACK_CAP_KM,
-    MAX_LONG_RUN_KM,
-    MAX_RUNNING_DAYS,
-)
+from quirun.rules.constants import CUTBACK_REDUCTION_RATIO, MAX_RUNNING_DAYS
 from quirun.rules.hard import check_hr1_session_cap, check_hr3_intensity_distribution, hr1_cap_km
 from quirun.rules.phases import assign_phase, compute_week_number
+from quirun.rules.progression import (
+    current_long_run_km,
+    is_cutback_week,
+    next_long_run_km,
+    redondear_bajo,
+)
 
 _DEFAULT_EASY_KM = 5.0
 
@@ -47,18 +47,19 @@ def _rodajes_en_ventana(historial: list[Activity], today: date) -> list[Activity
     ]
 
 
-def _distancia_larga_base(historial: list[Activity], today: date) -> float:
-    ventana = today - timedelta(days=30)
-    en_ventana = [a for a in historial if ventana <= a.date <= today]
-    if en_ventana:
-        return max(a.distance_km for a in en_ventana)
-    return HR1_FALLBACK_CAP_KM
-
-
 def _distancia_facil_base(historial: list[Activity], today: date) -> float:
+    """Tamaño "normal" del rodaje fácil: el máximo reciente, no la media.
+
+    La media se ve arrastrada hacia abajo por las propias semanas de
+    descarga que este mismo generador prescribe (cada descarga mete un
+    valor más bajo en la ventana, la siguiente media ya parte más baja,
+    y así en trinquete hasta casi desaparecer en 30 semanas). El máximo
+    no tiene ese problema: una sola semana normal dentro de la ventana
+    basta para que el rodaje "normal" no se erosione.
+    """
     rodajes = _rodajes_en_ventana(historial, today)
     if rodajes:
-        return sum(a.distance_km for a in rodajes) / len(rodajes)
+        return max(a.distance_km for a in rodajes)
     return _DEFAULT_EASY_KM
 
 
@@ -77,7 +78,7 @@ def generar_semana(
     week_start: date,
 ) -> PlannedWeek:
     """Genera la semana desde el historial real. No recibe ningún plan previo (HR-2)."""
-    fitness = estimate_critical_speed(historial, today=week_start)
+    pace = estimate_pace(historial, today=week_start)
     week_number = compute_week_number(goal.race_date, week_start)
     phase = assign_phase(week_number)
 
@@ -87,34 +88,15 @@ def generar_semana(
 
     cap_km, _ = hr1_cap_km(historial, week_start)
 
-    distancia_larga = round(
-        min(_distancia_larga_base(historial, week_start), MAX_LONG_RUN_KM, cap_km), 1
-    )
-    distancia_facil = round(min(_distancia_facil_base(historial, week_start), cap_km), 1)
+    tirada_actual = current_long_run_km(historial, week_start)
+    distancia_larga = next_long_run_km(tirada_actual, week_number, phase, cap_km)
 
-    incluir_calibracion = (
-        phase == Phase.CALIBRATION and week_number in CALIBRATION_VARIETY_KM and dias_faciles
-    )
-    distancia_calibracion = round(min(CALIBRATION_VARIETY_KM.get(week_number, 0.0), cap_km), 1)
+    distancia_facil = redondear_bajo(min(_distancia_facil_base(historial, week_start), cap_km))
+    if week_number > 1 and (phase == Phase.TAPER or is_cutback_week(week_number)):
+        distancia_facil = redondear_bajo(distancia_facil * CUTBACK_REDUCTION_RATIO)
 
     sesiones: list[PlannedSession] = []
-    for idx, dia in enumerate(dias_faciles):
-        if incluir_calibracion and idx == 0:
-            sesiones.append(
-                PlannedSession(
-                    day=dia,
-                    session_type=SessionType.QUALITY,
-                    distance_km=distancia_calibracion,
-                    duration_min=None,
-                    zone=Zone.THRESHOLD,
-                    description=(
-                        f"{distancia_calibracion:.1f} km a ritmo controlado, "
-                        "notablemente más rápido que tus rodajes (no al máximo)"
-                    ),
-                    purpose="Dato de ritmo distinto para estimar tu forma real (Critical Speed)",
-                )
-            )
-            continue
+    for dia in dias_faciles:
         sesiones.append(
             PlannedSession(
                 day=dia,
@@ -134,7 +116,11 @@ def generar_semana(
             duration_min=None,
             zone=Zone.EASY,
             description=f"{distancia_larga:.1f} km tirada larga",
-            purpose="Construir resistencia de base",
+            purpose=(
+                "Descarga: asimilar lo acumulado"
+                if distancia_larga < tirada_actual
+                else "Construir resistencia de base, progresión gradual"
+            ),
         )
     )
     sesiones.sort(key=lambda s: s.day)
@@ -142,9 +128,10 @@ def generar_semana(
     total_km = round(sum(s.distance_km or 0.0 for s in sesiones), 1)
 
     warnings: list[str] = []
-    if fitness.method == "fallback_easy_pace":
+    if pace.n_long == 0:
         warnings.append(
-            "Calibrando: aún no hay datos suficientes para estimar tu forma real."
+            "Todavía no hay tiradas largas registradas: el ritmo de maratón "
+            "mostrado es una referencia genérica, no un dato tuyo."
         )
 
     semana_sin_trazabilidad = PlannedWeek(
@@ -154,7 +141,7 @@ def generar_semana(
         sessions=tuple(sesiones),
         total_km=total_km,
         applied_rules=(),
-        fitness_used=fitness,
+        pace_used=pace,
         warnings=tuple(warnings),
     )
 

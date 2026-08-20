@@ -26,10 +26,13 @@ class Phase(Enum):
 
 
 class Zone(Enum):
-    EASY = "easy"            # 70-80% CS
-    MARATHON = "marathon"    # ~88% CS
-    THRESHOLD = "threshold"  # 92-97% CS
-    FAST = "fast"            # 105-110% CS
+    """Clasificación de intensidad de una sesión. Ver HR-3: solo EASY cuenta
+    como volumen fácil; el resto es lo que limita el 25% restante."""
+
+    EASY = "easy"
+    MARATHON = "marathon"
+    THRESHOLD = "threshold"
+    FAST = "fast"
 
 
 @dataclass(frozen=True)
@@ -69,15 +72,20 @@ class Activity:
 
 
 @dataclass(frozen=True)
-class FitnessEstimate:
+class PaceEstimate:
+    """Ritmos reales recientes. Sin modelo fisiológico: son datos, no una predicción.
+
+    `long_pace_s_km` es el proxy que usa el sistema para "ritmo de maratón":
+    el ritmo real de tus tiradas largas recientes, sin ningún ajuste ni
+    conversión. Es menos preciso que un modelo ajustado, pero no puede
+    equivocarse por mal ajuste de un modelo con pocos datos.
+    """
+
     date: date
-    cs_ms: float               # critical speed, m/s
-    cs_lower_ms: float         # extremo conservador -> el que se USA
-    cs_upper_ms: float
-    d_prime_m: float
-    n_points: int
-    confidence: str            # "low" | "medium" | "high"
-    method: str                # "regression" | "fallback_easy_pace"
+    easy_pace_s_km: float | None
+    long_pace_s_km: float | None
+    n_easy: int
+    n_long: int
 
 
 @dataclass(frozen=True)
@@ -107,14 +115,22 @@ class PlannedWeek:
     sessions: tuple[PlannedSession, ...]
     total_km: float
     applied_rules: tuple[AppliedRule, ...]   # trazabilidad -> input del LLM
-    fitness_used: FitnessEstimate
+    pace_used: PaceEstimate
     warnings: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class TrajectoryCheck:
-    status: str                 # "on_track" | "tight" | "unrealistic"
-    projected_time_s: int
-    projected_range_s: tuple[int, int]
+    """Viabilidad de llegar a la carrera con una base de resistencia segura.
+
+    Basado en volumen/tirada larga, no en una predicción de ritmo o marca:
+    ver CLAUDE.md P1 y "Predicciones de marca con falsa precisión".
+    """
+
+    status: str                  # "on_track" | "tight" | "unrealistic"
+    current_long_run_km: float
+    target_long_run_km: float
+    weeks_remaining: int
+    weeks_needed_min: int        # mínimo de semanas para llegar de forma segura (HR-1)
     message: str
     suggested_alternative: str | None

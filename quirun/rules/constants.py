@@ -22,14 +22,23 @@ MAX_LONG_RUN_KM = 32.0
 # Duración del plan (caso de uso concreto: maratón, ver CLAUDE.md)
 TOTAL_PLAN_WEEKS = 30
 
-# Fase de calibración — SPEC.md sección 7.
-# Semanas 2-4: introducir una sesión corta y más rápida que el rodaje fácil,
-# para poblar las bandas de duración cortas del estimador de Critical Speed
-# (sin variedad de ritmo, la regresión solo mide el ritmo fácil, no la CS real).
-# El rodaje fácil + la tirada larga ya cubren de forma natural la banda
-# 25-45min; estas distancias buscan cubrir además las bandas 5-12min y
-# 12-25min (qué banda cae en cuál depende del ritmo real del usuario ese
-# día, no es determinista: por eso se varía la distancia semana a semana).
-# 🔴 heurística: distancias fijas conservadoras, no calculadas sobre CS
-# (todavía no existe en calibración).
-CALIBRATION_VARIETY_KM: dict[int, float] = {2: 2.0, 3: 3.5, 4: 2.5}
+# Progresión de la tirada larga (sustituye al enfoque de Critical Speed).
+# 🟡 razonable: rango habitual en planes de maratón amateur, tirada larga
+# por debajo de la distancia de carrera completa (gestión de fatiga/lesión).
+# Ya está acotado por el propio MAX_LONG_RUN_KM.
+TARGET_LONG_RUN_KM = 30.0
+
+# Cada cuántas semanas hay una semana de descarga, y cuánto se reduce.
+# 🟡 razonable: práctica común de periodización (build/cutback), no una
+# cifra de un estudio específico.
+CUTBACK_EVERY_N_WEEKS = 4
+CUTBACK_REDUCTION_RATIO = 0.75
+
+# Semanas reservadas al taper al final del plan: no se sigue construyendo
+# volumen en ellas. Coincide con Phase.TAPER (semanas 29-30).
+TAPER_WEEKS = 2
+
+# HR-1 (Frandsen et al. 2025) es también el límite de velocidad de
+# progresión: ninguna subida de tirada larga puede ser más agresiva que
+# el propio techo de seguridad de sesión individual.
+LONG_RUN_GROWTH_RATIO = HR1_CAP_RATIO

@@ -70,15 +70,13 @@ class Activity:
 
 
 @dataclass(frozen=True)
-class FitnessEstimate:
+class PaceEstimate:
+    """Ritmos reales recientes. Sin Critical Speed (descartado, ver sección 3)."""
     date: date
-    cs_ms: float              # critical speed, m/s
-    cs_lower_ms: float        # extremo conservador -> el que se USA
-    cs_upper_ms: float
-    d_prime_m: float
-    n_points: int
-    confidence: str           # "low" | "medium" | "high"
-    method: str               # "regression" | "fallback_easy_pace"
+    easy_pace_s_km: float | None
+    long_pace_s_km: float | None   # proxy de "ritmo de maratón": dato real, sin ajuste
+    n_easy: int
+    n_long: int
 
 
 @dataclass(frozen=True)
@@ -108,15 +106,18 @@ class PlannedWeek:
     sessions: tuple[PlannedSession, ...]
     total_km: float
     applied_rules: tuple[AppliedRule, ...]   # trazabilidad -> input del LLM
-    fitness_used: FitnessEstimate
+    pace_used: PaceEstimate
     warnings: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class TrajectoryCheck:
-    status: str               # "on_track" | "tight" | "unrealistic"
-    projected_time_s: int
-    projected_range_s: tuple[int, int]
+    """Viabilidad basada en volumen/tirada larga, no en predicción de ritmo."""
+    status: str                 # "on_track" | "tight" | "unrealistic"
+    current_long_run_km: float
+    target_long_run_km: float
+    weeks_remaining: int
+    weeks_needed_min: int
     message: str
     suggested_alternative: str | None
 ```
@@ -138,17 +139,18 @@ quirun/
 │   ├── models.py
 │   ├── storage.py            # SQLite, la única capa con efectos secundarios
 │   ├── fitness/
-│   │   ├── critical_speed.py # estimación
-│   │   └── zones.py          # CS -> ritmos por zona
+│   │   └── pace.py           # ritmos reales recientes, sin modelo (sección 3)
 │   ├── rules/
 │   │   ├── constants.py      # todos los umbrales, en un solo sitio
 │   │   ├── hard.py           # HR-1, HR-2, HR-3 (validadores)
-│   │   ├── adapt.py          # R-ADAPT-1..8
-│   │   └── phases.py         # asignación de fase, volúmenes objetivo
+│   │   ├── progression.py    # progresión de tirada larga (sección 3)
+│   │   ├── adapt.py          # R-ADAPT-1..8 (pendiente, Hito 2)
+│   │   └── phases.py         # asignación de fase
 │   ├── planner/
-│   │   ├── generator.py      # construir_semana
+│   │   ├── generator.py      # generar_semana
 │   │   └── validator.py      # última barrera
-│   ├── trajectory.py         # chequeo de realismo
+│   ├── trajectory.py         # chequeo de viabilidad (sección 6)
+│   ├── dashboard.py          # dashboard HTML local (Hito 3, adelantado)
 │   └── cli.py
 └── tests/
     ├── test_hard_rules.py    # PRIMERO
@@ -160,62 +162,72 @@ quirun/
 
 ---
 
-## 3. Estimación de Critical Speed
+## 3. Ritmo y progresión (Critical Speed descartado)
 
-### Modelo
+**Decisión de diseño (post-Hito 1):** se probó un estimador de Critical
+Speed (regresión sobre bandas de duración, Smyth & Muniz-Pumares 2020).
+Se descartó: para dar una estimación real exigía prescribir sesiones más
+rápidas solo para alimentar el modelo (variedad de ritmo, no solo de
+duración — sin eso la regresión mide tu ritmo fácil, no una CS real), y
+la estimación se degradaba sola de vuelta al fallback a las ~8-9 semanas
+sin recalibración continua. Mucha maquinaria y algo de riesgo (forzar
+ritmos más rápidos pronto) para una herramienta de uso personal — choca
+con P1 y P7. Ver `quirun/fitness/pace.py` y el historial de commits para
+el razonamiento completo.
 
-Relación lineal distancia–tiempo sobre los mejores esfuerzos:
-
-```
-d = CS · t + D'
-```
-- `CS` (pendiente) = velocidad crítica en m/s
-- `D'` (intercepto) = capacidad de trabajo por encima de CS, en metros
-
-### Algoritmo
-
-```python
-def estimate_critical_speed(
-    activities: list[Activity],
-    window_weeks: int = 8,
-) -> FitnessEstimate:
-    """
-    1. Filtrar actividades de las últimas `window_weeks`.
-    2. Descartar sesiones con paradas evidentes (ritmo > 2x la mediana).
-    3. Agrupar por duración en bandas: 5-12min, 12-25min, 25-45min, 45-90min.
-    4. Por banda, quedarse con el punto de MAYOR velocidad media (envolvente superior).
-    5. Requiere >= 3 bandas pobladas. Si no, usar fallback.
-    6. Regresión lineal por mínimos cuadrados de distancia (m) sobre tiempo (s).
-    7. cs_lower = CS - 1.96 * error_estandar_pendiente  <- ES EL QUE SE USA
-    8. confidence segun n_points y rango de duraciones cubierto.
-
-    Fuente: Smyth & Muniz-Pumares (2020), Med Sci Sports Exerc.
-    Validado en corredores recreativos de maratón. Nivel: 🟢
-    """
-```
-
-### Fallback (arranque en frío)
+### Ritmo: datos reales, sin modelo
 
 ```python
-def fallback_estimate(activities) -> FitnessEstimate:
+def estimate_pace(activities: list[Activity], today: date) -> PaceEstimate:
     """
-    Sin datos suficientes: asumir que el ritmo medio de rodaje ≈ 72% de CS.
-    Marcar confidence="low" y method="fallback_easy_pace".
-    El plan generado se etiqueta como 'calibrando'.
-    Nivel: 🔴 heurística. Se sustituye en cuanto haya datos reales.
+    Media de ritmo (seg/km) de rodajes fáciles y de tiradas largas en las
+    últimas 8 semanas. Sin regresión, sin conversión, sin ajuste.
+    `long_pace_s_km` es el proxy de "ritmo de maratón": el ritmo real de
+    tus tiradas largas, tal cual. Menos preciso que un modelo ajustado,
+    pero no se puede desviar por mal ajuste con pocos datos.
+    Nivel: dato observado, no una regla con nivel de evidencia propio.
     """
 ```
 
-### Zonas derivadas
+### Progresión: tirada larga hacia un objetivo, acotada por HR-1
 
-Todas las zonas se calculan sobre **`cs_lower_ms`**, nunca sobre `cs_ms`. Aplicación directa de P1.
+Sustituye a cualquier tabla fija "semana N → X km". Ver
+`quirun/rules/progression.py`.
 
-| Zona | % de cs_lower |
-|---|---|
-| EASY | 70–80 % |
-| MARATHON | 88 % |
-| THRESHOLD | 92–97 % |
-| FAST | 105–110 % |
+```python
+def next_long_run_km(
+    current_km: float,      # tirada larga real más reciente (P1, HR-2)
+    week_number: int,
+    phase: Phase,
+    cap_km: float,           # mismo techo que usa HR-1, no una cifra nueva
+    target_km: float = TARGET_LONG_RUN_KM,   # 30 km — 🟡 razonable, por debajo
+                                              # de la distancia de carrera completa
+) -> float:
+    """
+    Semana 1: mantener lo que el usuario ya hace, solo observar.
+    Taper o semana de descarga (cada 4 semanas): reducir un 25%.
+    Resto: subir hacia el objetivo al ritmo máximo que HR-1 permitiría
+    para cualquier sesión (110%), acotado siempre por `cap_km`.
+
+    El volumen semanal total NO tiene un objetivo propio: crece de forma
+    orgánica junto con la tirada larga (para amateurs, la tirada larga
+    suele rondar el 35-45% del volumen semanal). El único techo de
+    volumen sigue siendo MAX_WEEKLY_KM=70.
+    """
+```
+
+**Nota de implementación importante:** redondear una distancia recortada
+a un techo (`cap_km`) con `round()` normal puede empujarla ligeramente
+por encima del techo real sin redondear (ej. `8.8 × 1.10 = 9.68` →
+`round()` da `9.7`, que ya viola el `9.68` exacto que comprueba el
+validador). `redondear_bajo()` en `progression.py` redondea siempre hacia
+abajo para evitarlo.
+
+**Nota de implementación importante (2):** el rodaje fácil "base" se
+calcula con el **máximo** reciente de rodajes fáciles, no la media. Con
+la media, cada semana de descarga mete un valor más bajo en la ventana
+de 30 días, la siguiente media ya parte más baja, y así en trinquete
+hasta casi desaparecer en pocos meses. El máximo no tiene ese problema.
 
 ---
 
@@ -272,10 +284,10 @@ Cada una implementada en `quirun/rules/adapt.py` como función pura que recibe e
 | ID | Disparador | Efecto |
 |---|---|---|
 | **R-ADAPT-1** | Sesiones perdidas | Nada que recuperar. Garantizado por construcción |
-| **R-ADAPT-2** | Fin de bloque de 4 semanas | Recalibrar CS. Cambio de ritmos limitado a ±3 %. Si CS baja → aplicar inmediato; si sube → amortiguado |
+| **R-ADAPT-2** | Fin de bloque de 4 semanas | Ya cubierto por la progresión de tirada larga (`rules/progression.py`): descarga automática cada 4 semanas, sin necesidad de una regla aparte |
 | **R-ADAPT-3** | Días sin correr: 7–13 / 14–27 / 28+ | Volumen al 75 % / 60 % / recalibración completa. Reconstrucción en 2 / 3 / N semanas |
 | **R-ADAPT-4** | ≥3 señales de fatiga en 2 semanas | Descarga inmediata al 60 %, aunque no toque |
-| **R-ADAPT-5** | CS mejora por encima de lo previsto | Actualizar ritmos, **NO** acelerar volumen |
+| **R-ADAPT-5** | *(retirada — era sobre CS, ver sección 3)* | — |
 | **R-ADAPT-6** | Sin mejora en 6–8 sem con buena adherencia | Diagnóstico en orden: recuperación → volumen fácil → ¿rodajes demasiado rápidos? Nunca añadir intensidad primero |
 | **R-ADAPT-7** | Adherencia <70 % durante 3 sem por motivos de vida | Rediseñar a menos días manteniendo calidad. Tono neutro |
 | **R-ADAPT-8** | Fin de bloque | Chequeo de trayectoria |
@@ -289,52 +301,54 @@ Cuenta como señal:
 
 ---
 
-## 6. Chequeo de trayectoria (R-PER-3 / R-ADAPT-8)
+## 6. Chequeo de trayectoria (rediseñado: volumen, no ritmo)
 
-Esta es la función que decide si el objetivo es realista. **El usuario no fija el objetivo de tiempo a ciegas: QuiRun lo evalúa.**
+Esta es la función que decide si el objetivo es alcanzable con seguridad.
+**El usuario no fija el objetivo a ciegas: QuiRun lo evalúa.** Ver
+`quirun/trajectory.py`.
+
+No predice ritmo ni marca (eso era el enfoque de Critical Speed,
+descartado — ver sección 3). Responde una pregunta más simple y más
+robusta: dado dónde está la tirada larga hoy y cuántas semanas quedan,
+¿da tiempo a llegar a una base de resistencia segura sin forzar subidas
+más agresivas de lo que HR-1 permite?
 
 ```python
 def check_trajectory(
-    fitness: FitnessEstimate,
-    goal: Goal,
+    current_long_run_km: float,
     weeks_remaining: int,
-    adherence: float,
+    target_long_run_km: float = TARGET_LONG_RUN_KM,   # 30 km
 ) -> TrajectoryCheck:
     """
-    1. Ritmo de maratón alcanzable ≈ 88% de cs_lower.
-       (Ratio conservador. Recalibrar con datos reales de tirada larga
-       cuando existan: si el usuario sostiene tramos largos por encima
-       del 88%, subir el ratio para ese usuario.)
-
-    2. Mejora esperada de CS en las semanas restantes, con adherencia buena:
-         conservador: 0.15% / semana
-         optimista:   0.30% / semana
-       Para el veredicto se usa SIEMPRE el conservador (P1).
-
-    3. Comparar tiempo proyectado con objetivo:
-         dentro del rango conservador        -> "on_track"
-         solo alcanzable con el optimista    -> "tight"
-         fuera de ambos                      -> "unrealistic"
-
-    4. Si "unrealistic": proponer alternativa CONCRETA
-       (tiempo objetivo revisado, o cambio de fecha).
+    1. Pasos necesarios para llegar de la tirada actual al objetivo,
+       subiendo al máximo ritmo que HR-1 permitiría cada vez (110%).
+    2. Cada paso necesita una semana de asimilación/descarga detrás:
+       dos semanas por paso. 🟡 razonable (periodización), no un
+       estudio específico.
+    3. Comparar semanas necesarias con semanas disponibles (menos el
+       taper):
+         con holgura (<70% de las disponibles)  -> "on_track"
+         ajustado pero posible                  -> "tight"
+         no llega                                -> "unrealistic"
+    4. Si "unrealistic": proponer alternativa CONCRETA (más semanas
+       necesarias, u objetivo de tirada larga más corto / "terminar sano").
        Se comunica pronto, no en la semana 28.
 
-    Devolver SIEMPRE rangos, nunca un número exacto. P7 y honestidad.
+    Devolver SIEMPRE rangos/semanas, nunca una marca proyectada. P7 y honestidad.
     """
 ```
 
 ---
 
-## 7. Fase de calibración (semanas 1–4)
+## 7. Primeras semanas (fase de calibración)
 
-Diseño importante: **el sistema no pregunta al usuario dónde está, lo averigua.**
+Diseño importante: **el sistema no pregunta al usuario dónde está, lo averigua** — parte siempre de la tirada larga y el rodaje real más recientes (P1, HR-2).
 
-- Semana 1: mantener lo que el usuario ya hace. Solo registrar.
-- Semanas 2–4: introducir variedad de duraciones para poblar las bandas del estimador de CS (una sesión más corta y rápida, una más larga), siempre dentro de HR-1.
-- Fin de semana 4: primera estimación de CS con `confidence` real + primer `TrajectoryCheck` + propuesta de objetivo.
+- Semana 1: mantener lo que el usuario ya hace. Solo registrar, no se toca nada todavía (`next_long_run_km` devuelve la tirada actual sin cambios).
+- Semanas 2 en adelante: la progresión de `rules/progression.py` empieza a hacer crecer la tirada larga hacia el objetivo, con descargas cada 4 semanas.
+- Con la primera tirada larga registrada, `quirun status`/`dashboard` ya muestran un `TrajectoryCheck` real: no hace falta esperar a semana 4 (ya no hay estimador que calibrar).
 
-Salida al usuario al final de la calibración: *"Con lo que he visto en 4 semanas, tu ritmo de maratón está en torno a X:XX–Y:YY. El objetivo de 3h30 es [alcanzable / ajustado / no realista en 26 semanas]."*
+Salida al usuario: *"Tirada larga actual: X km. [Con margen / Justo / No da tiempo] para llegar a 30 km en las N semanas que quedan."*
 
 ---
 
@@ -347,8 +361,9 @@ quirun log                      # registrar sesión (interactivo)
 quirun log --km 12 --time 68:00 --rpe 4
 quirun week                     # ver semana actual
 quirun week --next              # generar la siguiente
-quirun status                   # forma, fase, adherencia, trayectoria
+quirun status                   # fase, tirada larga actual, viabilidad (TrajectoryCheck)
 quirun why                      # por qué la semana es así (lee applied_rules)
+quirun dashboard                # HTML local: progreso, historial, próximas semanas
 quirun skip --day thu --reason work
 quirun fatigue --level high
 quirun pain --zone achilles --days 3

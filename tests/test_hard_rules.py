@@ -65,7 +65,7 @@ def _week(sessions: tuple[PlannedSession, ...]) -> PlannedWeek:
         sessions=sessions,
         total_km=sum(s.distance_km or 0 for s in sessions),
         applied_rules=(),
-        fitness_used=None,  # type: ignore[arg-type]
+        pace_used=None,  # type: ignore[arg-type]
         warnings=(),
     )
 

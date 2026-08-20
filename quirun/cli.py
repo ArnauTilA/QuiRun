@@ -24,10 +24,11 @@ from rich.console import Console
 from rich.table import Table
 
 from quirun.dashboard import render_dashboard
-from quirun.fitness.critical_speed import estimate_critical_speed
+from quirun.fitness.pace import estimate_pace
 from quirun.models import Activity, Goal, PlannedWeek, Profile, SessionType
 from quirun.planner.generator import generar_semana
 from quirun.planner.validator import HardConstraintViolation
+from quirun.rules.progression import current_long_run_km
 from quirun.storage import (
     add_activity,
     default_db_path,
@@ -38,6 +39,7 @@ from quirun.storage import (
     save_goal,
     save_profile,
 )
+from quirun.trajectory import check_trajectory
 
 app = typer.Typer(help="QuiRun — entrenador de running por CLI")
 console = Console()
@@ -232,6 +234,39 @@ def why() -> None:
     console.print(tabla)
 
 
+def _semanas_restantes(goal: Goal, hoy: date) -> int:
+    dias = (goal.race_date - hoy).days
+    if dias <= 0:
+        return 0
+    return -(-dias // 7)  # ceil sin importar math
+
+
+@app.command()
+def status() -> None:
+    """Forma actual, fase del plan y viabilidad de llegar a tiempo."""
+    conn = get_connection()
+    profile, goal = _requerir_perfil_y_objetivo(conn)
+    historial = load_activities(conn)
+    conn.close()
+
+    hoy = date.today()
+    semana = generar_semana(historial, goal, profile, week_start=_monday_of(hoy))
+    tirada_actual = current_long_run_km(historial, hoy)
+    trayectoria = check_trajectory(tirada_actual, _semanas_restantes(goal, hoy))
+
+    console.print(f"Semana {semana.week_number}/30 · fase {semana.phase.value}")
+    console.print(f"Tirada larga actual: {tirada_actual:.1f} km")
+    if semana.pace_used.long_pace_s_km is not None:
+        m = int(semana.pace_used.long_pace_s_km // 60)
+        s = int(round(semana.pace_used.long_pace_s_km % 60))
+        console.print(f"Ritmo reciente en tirada larga: {m}:{s:02d}/km")
+
+    color = {"on_track": "green", "tight": "yellow", "unrealistic": "red"}[trayectoria.status]
+    console.print(f"[{color}]{trayectoria.message}[/{color}]")
+    if trayectoria.suggested_alternative:
+        console.print(f"[yellow]{trayectoria.suggested_alternative}[/yellow]")
+
+
 @app.command()
 def dashboard(
     abrir: bool = typer.Option(True, "--open/--no-open", help="Abrir el dashboard en el navegador"),
@@ -243,8 +278,10 @@ def dashboard(
     conn.close()
 
     hoy = date.today()
-    fitness = estimate_critical_speed(historial, today=hoy)
+    pace = estimate_pace(historial, today=hoy)
     lunes_actual = _monday_of(hoy)
+    tirada_actual = current_long_run_km(historial, hoy)
+    trayectoria = check_trajectory(tirada_actual, _semanas_restantes(goal, hoy))
 
     try:
         semana_actual = generar_semana(historial, goal, profile, week_start=lunes_actual)
@@ -256,7 +293,7 @@ def dashboard(
         raise typer.Exit(code=1) from exc
 
     contenido_html = render_dashboard(
-        profile, goal, historial, fitness, semana_actual, semana_siguiente, hoy
+        profile, goal, historial, pace, trayectoria, semana_actual, semana_siguiente, hoy
     )
 
     ruta = default_db_path().parent / "dashboard.html"
