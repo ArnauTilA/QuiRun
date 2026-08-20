@@ -12,8 +12,10 @@ capas de reglas/fitness/planner y produce texto. No accede a storage.
 import html
 from datetime import date, timedelta
 
-from quirun.models import Activity, FitnessEstimate, Goal, PlannedWeek, Profile, Zone
 from quirun.fitness.zones import pace_range_s_per_km
+from quirun.models import Activity, FitnessEstimate, Goal, PlannedWeek, Profile, Zone
+from quirun.planner.generator import generar_semana
+from quirun.planner.validator import HardConstraintViolation
 
 _NOMBRES_DIA = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
 _CONFIANZA_ES = {"low": "baja", "medium": "media", "high": "alta"}
@@ -60,42 +62,79 @@ def _color_rpe(rpe: int) -> str:
     return "var(--warn)"
 
 
-def _volumen_semanal(activities: list[Activity], hoy: date, n_semanas: int = 12) -> list[tuple[str, float]]:
+def _volumen_semanal_comparado(
+    activities: list[Activity],
+    goal: Goal,
+    profile: Profile,
+    hoy: date,
+    n_semanas: int = 12,
+) -> list[tuple[str, float, float]]:
+    """(etiqueta, km reales, km planificados) por semana, últimas `n_semanas`.
+
+    Lo "planificado" de una semana pasada se reconstruye llamando a
+    generar_semana() solo con el historial anterior a esa semana (HR-2: no
+    se guarda ningún plan, así que no hay nada que leer — se recalcula).
+    Usa el objetivo y el perfil ACTUALES incluso para semanas pasadas: no
+    se guarda un histórico de objetivos/perfiles anteriores (P7).
+    """
     lunes_actual = hoy - timedelta(days=hoy.weekday())
     semanas = [lunes_actual - timedelta(weeks=i) for i in range(n_semanas - 1, -1, -1)]
-    totales = {lunes: 0.0 for lunes in semanas}
-    for a in activities:
-        lunes_de_a = a.date - timedelta(days=a.date.weekday())
-        if lunes_de_a in totales:
-            totales[lunes_de_a] += a.distance_km
-    return [(lunes.strftime("%d/%m"), round(km, 1)) for lunes, km in totales.items()]
+
+    resultado: list[tuple[str, float, float]] = []
+    for lunes in semanas:
+        domingo = lunes + timedelta(days=6)
+        real = sum(a.distance_km for a in activities if lunes <= a.date <= domingo)
+
+        historial_previo = [a for a in activities if a.date < lunes]
+        try:
+            planificado = generar_semana(historial_previo, goal, profile, week_start=lunes).total_km
+        except HardConstraintViolation:
+            planificado = 0.0
+
+        resultado.append((lunes.strftime("%d/%m"), round(real, 1), round(planificado, 1)))
+    return resultado
 
 
-def _bar_chart_svg(datos: list[tuple[str, float]]) -> str:
-    if not datos or all(v == 0 for _, v in datos):
+def _bar_chart_comparativo_svg(datos: list[tuple[str, float, float]]) -> str:
+    if not datos or all(real == 0 and plan == 0 for _, real, plan in datos):
         return "<p class='vacio'>Todavía no hay suficiente historial para ver una tendencia.</p>"
 
-    alto, ancho_barra, gap = 150, 28, 12
-    max_valor = max(v for _, v in datos) or 1.0
-    ancho_total = len(datos) * (ancho_barra + gap) + gap
+    alto = 150
+    ancho_barra, gap_par, gap_grupo = 12, 3, 14
+    ancho_grupo = ancho_barra * 2 + gap_par
+    max_valor = max(max(real, plan) for _, real, plan in datos) or 1.0
+    ancho_total = len(datos) * (ancho_grupo + gap_grupo) + gap_grupo
 
     partes = []
-    for i, (etiqueta, valor) in enumerate(datos):
-        x = gap + i * (ancho_barra + gap)
-        alto_barra = (valor / max_valor) * (alto - 34) if max_valor > 0 else 0.0
-        y = alto - 22 - alto_barra
-        etiqueta_y = y - 5 if alto_barra > 14 else y + 12
-        clase_valor = "valor-barra valor-barra--sobre" if alto_barra > 14 else "valor-barra valor-barra--dentro"
+    for i, (etiqueta, real, plan) in enumerate(datos):
+        x_grupo = gap_grupo + i * (ancho_grupo + gap_grupo)
+        alto_real = (real / max_valor) * (alto - 34) if max_valor > 0 else 0.0
+        alto_plan = (plan / max_valor) * (alto - 34) if max_valor > 0 else 0.0
+        y_real = alto - 22 - alto_real
+        y_plan = alto - 22 - alto_plan
+        x_real = x_grupo
+        x_plan = x_grupo + ancho_barra + gap_par
+
         partes.append(
-            f'<rect x="{x}" y="{y:.1f}" width="{ancho_barra}" height="{alto_barra:.1f}" rx="4" class="barra" />'
-            f'<text x="{x + ancho_barra / 2:.1f}" y="{etiqueta_y:.1f}" class="{clase_valor}" text-anchor="middle">{valor:.0f}</text>'
-            f'<text x="{x + ancho_barra / 2:.1f}" y="{alto - 6}" class="etiqueta-eje" text-anchor="middle">{_esc(etiqueta)}</text>'
+            "<g>"
+            f"<title>{_esc(etiqueta)}: {real:.1f} km reales · {plan:.1f} km planificados</title>"
+            f'<rect x="{x_real:.1f}" y="{y_real:.1f}" width="{ancho_barra}" height="{alto_real:.1f}" rx="3" class="barra-real" />'
+            f'<rect x="{x_plan:.1f}" y="{y_plan:.1f}" width="{ancho_barra}" height="{alto_plan:.1f}" rx="3" class="barra-plan" />'
+            f'<text x="{x_grupo + ancho_grupo / 2:.1f}" y="{alto - 6}" class="etiqueta-eje" text-anchor="middle">{_esc(etiqueta)}</text>'
+            "</g>"
         )
 
-    return (
-        f'<svg viewBox="0 0 {ancho_total} {alto}" class="chart-volumen" role="img" '
-        f'aria-label="Volumen semanal en kilómetros">{"".join(partes)}</svg>'
+    leyenda = (
+        '<div class="leyenda-chart">'
+        '<span><i class="muestra muestra-real"></i>Real</span>'
+        '<span><i class="muestra muestra-plan"></i>Planificado</span>'
+        "</div>"
     )
+    svg = (
+        f'<svg viewBox="0 0 {ancho_total} {alto}" class="chart-volumen" role="img" '
+        f'aria-label="Volumen semanal: real comparado con planificado">{"".join(partes)}</svg>'
+    )
+    return leyenda + svg
 
 
 def _rpe_chart_svg(activities: list[Activity], n: int = 20) -> str:
@@ -191,7 +230,7 @@ def render_dashboard(
             "haya más historial.</p>"
         )
 
-    volumen = _volumen_semanal(activities, hoy)
+    volumen = _volumen_semanal_comparado(activities, goal, profile, hoy)
     logs_ordenados = sorted(activities, key=lambda a: a.date, reverse=True)
     filas_log = "".join(_fila_log(a) for a in logs_ordenados)
 
@@ -242,8 +281,12 @@ def render_dashboard(
 {aviso_calibrando}
 
 <section class="bloque">
-  <h2>Progreso — volumen semanal</h2>
-  {_bar_chart_svg(volumen)}
+  <h2>Progreso — volumen semanal (real vs. planificado)</h2>
+  {_bar_chart_comparativo_svg(volumen)}
+  <p class="aviso aviso-suave">
+    Lo planificado de semanas pasadas se recalcula con tu objetivo y perfil
+    actuales, no es lo que se te habría mostrado entonces.
+  </p>
 </section>
 
 <section class="bloque">
@@ -369,10 +412,16 @@ th { color: var(--text-muted); font-weight: 600; font-size: 0.78rem; text-transf
 .aviso-suave { background: transparent; padding: 8px 0 0; color: var(--text-muted); }
 .vacio { color: var(--text-muted); font-size: 0.85rem; }
 .chart-volumen, .chart-rpe { width: 100%; height: auto; max-width: 620px; }
-.barra { fill: var(--accent); }
 .etiqueta-eje { font-size: 8px; fill: var(--text-muted); }
-.valor-barra { font-size: 8px; fill: var(--text-muted); }
-.valor-barra--dentro { fill: white; }
+.barra-real { fill: var(--accent); }
+.barra-plan { fill: var(--text-muted); opacity: 0.35; }
+.leyenda-chart { display: flex; gap: 16px; font-size: 0.78rem; color: var(--text-muted); margin-bottom: 8px; }
+.leyenda-chart .muestra {
+  display: inline-block; width: 10px; height: 10px; border-radius: 3px;
+  margin-right: 5px; vertical-align: middle;
+}
+.muestra-real { background: var(--accent); }
+.muestra-plan { background: var(--text-muted); opacity: 0.35; }
 .linea-rpe { stroke: var(--accent); stroke-width: 2; }
 .pie { margin-top: 28px; color: var(--text-muted); font-size: 0.78rem; text-align: center; }
 """

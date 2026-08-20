@@ -3,9 +3,11 @@
 `generar_semana()` no recibe ni lee ningún plan previo: cada semana se
 construye desde el historial real. Esto garantiza HR-2 por construcción.
 
-Versión Hito 1: plan conservador (rodajes fáciles + una tirada larga),
-sin sesiones de calidad todavía. La progresión de fase e intensidad
-(R-ADAPT-*) llega en el Hito 2.
+Versión Hito 1: plan conservador (rodajes fáciles + una tirada larga).
+En semanas 2-4 de calibración se añade una sesión corta y más rápida
+(SPEC.md sección 7) para que el estimador de Critical Speed tenga datos
+a distinto ritmo, no solo distinta duración al mismo ritmo fácil.
+La progresión de fase e intensidad (R-ADAPT-*) llega en el Hito 2.
 """
 
 from dataclasses import replace
@@ -16,6 +18,7 @@ from quirun.models import (
     Activity,
     AppliedRule,
     Goal,
+    Phase,
     PlannedSession,
     PlannedWeek,
     Profile,
@@ -23,7 +26,12 @@ from quirun.models import (
     Zone,
 )
 from quirun.planner.validator import Context, validar
-from quirun.rules.constants import HR1_FALLBACK_CAP_KM, MAX_LONG_RUN_KM, MAX_RUNNING_DAYS
+from quirun.rules.constants import (
+    CALIBRATION_VARIETY_KM,
+    HR1_FALLBACK_CAP_KM,
+    MAX_LONG_RUN_KM,
+    MAX_RUNNING_DAYS,
+)
 from quirun.rules.hard import check_hr1_session_cap, check_hr3_intensity_distribution, hr1_cap_km
 from quirun.rules.phases import assign_phase, compute_week_number
 
@@ -84,8 +92,29 @@ def generar_semana(
     )
     distancia_facil = round(min(_distancia_facil_base(historial, week_start), cap_km), 1)
 
+    incluir_calibracion = (
+        phase == Phase.CALIBRATION and week_number in CALIBRATION_VARIETY_KM and dias_faciles
+    )
+    distancia_calibracion = round(min(CALIBRATION_VARIETY_KM.get(week_number, 0.0), cap_km), 1)
+
     sesiones: list[PlannedSession] = []
-    for dia in dias_faciles:
+    for idx, dia in enumerate(dias_faciles):
+        if incluir_calibracion and idx == 0:
+            sesiones.append(
+                PlannedSession(
+                    day=dia,
+                    session_type=SessionType.QUALITY,
+                    distance_km=distancia_calibracion,
+                    duration_min=None,
+                    zone=Zone.THRESHOLD,
+                    description=(
+                        f"{distancia_calibracion:.1f} km a ritmo controlado, "
+                        "notablemente más rápido que tus rodajes (no al máximo)"
+                    ),
+                    purpose="Dato de ritmo distinto para estimar tu forma real (Critical Speed)",
+                )
+            )
+            continue
         sesiones.append(
             PlannedSession(
                 day=dia,
