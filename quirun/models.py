@@ -72,6 +72,18 @@ class Activity:
 
 
 @dataclass(frozen=True)
+class SkipEvent:
+    """Una sesión que el usuario decide no hacer, con motivo (P4: no es un fallo).
+
+    No se usa para "recuperar" nada (HR-2): solo alimenta señales de
+    adaptación, p.ej. R-ADAPT-4 cuando el motivo es cansancio.
+    """
+
+    date: date
+    reason: str
+
+
+@dataclass(frozen=True)
 class PaceEstimate:
     """Ritmos reales recientes. Sin modelo fisiológico: son datos, no una predicción.
 

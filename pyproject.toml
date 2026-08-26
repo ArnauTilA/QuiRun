@@ -6,6 +6,8 @@ requires-python = ">=3.11"
 dependencies = [
     "typer>=0.12",
     "rich>=13.0",
+    "anthropic>=0.40",
+    "python-dotenv>=1.0",
 ]
 
 [project.scripts]

@@ -20,9 +20,12 @@ if sys.platform == "win32":
         sys.stderr.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
     except (AttributeError, ValueError):
         pass
+from dotenv import load_dotenv
 from rich.console import Console
 from rich.table import Table
 
+from quirun.coach.chat import DEFAULT_MODEL, build_system_blocks, run_chat_loop
+from quirun.coach.context import build_context_text
 from quirun.dashboard import render_dashboard
 from quirun.fitness.pace import estimate_pace
 from quirun.models import Activity, Goal, PlannedWeek, Profile, SessionType
@@ -40,6 +43,13 @@ from quirun.storage import (
     save_profile,
 )
 from quirun.trajectory import check_trajectory
+
+# Clave de Anthropic: primero ~/.quirun/.env (uso normal, funciona desde
+# cualquier directorio), luego un .env en el directorio de trabajo (cómodo
+# en desarrollo). Si ninguno existe, load_dotenv no hace nada y se sigue
+# leyendo la variable de entorno normal si ya está definida.
+load_dotenv(default_db_path().parent / ".env")
+load_dotenv()
 
 app = typer.Typer(help="QuiRun — entrenador de running por CLI")
 console = Console()
@@ -303,6 +313,34 @@ def dashboard(
 
     if abrir:
         webbrowser.open(ruta.as_uri())
+
+
+@app.command()
+def chat(
+    model: str = typer.Option(
+        DEFAULT_MODEL, "--model", help="Modelo de Anthropic a usar (por defecto, el más capaz)"
+    ),
+) -> None:
+    """Chatea con tu entrenador QuiRun: conoce tu historial, objetivo y plan, no los cambia."""
+    conn = get_connection()
+    profile, goal = _requerir_perfil_y_objetivo(conn)
+    historial = load_activities(conn)
+    conn.close()
+
+    hoy = date.today()
+    try:
+        semana_actual = generar_semana(historial, goal, profile, week_start=_monday_of(hoy))
+    except HardConstraintViolation as exc:
+        console.print(f"[red]No se pudo generar la semana actual: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    tirada_actual = current_long_run_km(historial, hoy)
+    trayectoria = check_trajectory(tirada_actual, _semanas_restantes(goal, hoy))
+
+    contexto = build_context_text(profile, goal, historial, semana_actual, trayectoria, hoy)
+    system_blocks = build_system_blocks(contexto)
+
+    run_chat_loop(console, system_blocks, model=model)
 
 
 if __name__ == "__main__":
